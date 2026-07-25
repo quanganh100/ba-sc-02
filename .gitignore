@@ -1,0 +1,16 @@
+# Python / backend
+.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+leads.db
+hallucination_test_results.md
+
+# Node / frontend
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+
+# Chung
+.DS_Store

@@ -1,0 +1,70 @@
+# docker-compose.yml
+# Đặt file này ở thư mục gốc dự án, ngang hàng với 2 thư mục backend/ và frontend/
+#
+# Cấu trúc giả định:
+#   project-root/
+#     ├── backend/        (backend.py, rag_chain.py, build_index.py, db.py,
+#     │                     personalization.py, lead_extractor.py, requirements.txt,
+#     │                     data/ chứa các file .md, Dockerfile, .dockerignore)
+#     ├── frontend/        (Next.js app đã scaffold, Dockerfile, .dockerignore)
+#     ├── .env             (các API key: ANTHROPIC_API_KEY, JINA_API_KEY, QDRANT_URL, QDRANT_API_KEY...)
+#     └── docker-compose.yml
+#
+# Nếu cấu trúc thư mục thật của bạn khác, sửa lại "context" bên dưới cho khớp.
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        # Chỉ cần lúc build để cài validator từ Guardrails Hub (ToxicLanguage, DetectPII).
+        GUARDRAILS_TOKEN: ${GUARDRAILS_TOKEN}
+    container_name: da2_backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Ghi đè giá trị mặc định trong .env (leads.db) để khớp với volume bên dưới —
+      # nếu không ghi đè, dữ liệu leads sẽ nằm ngoài volume và mất khi rebuild container.
+      DB_PATH: /app/db_data/leads.db
+    ports:
+      - "8000:8000"
+    volumes:
+      # Giữ lại database SQLite (leads, chat logs) giữa các lần restart/rebuild container
+      - sqlite_data:/app/db_data
+      # Dữ liệu markdown ASU (41 file) — mount read-only vì backend chỉ đọc, không ghi
+      - ./backend/data:/app/data:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - da2_network
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # Vì Next.js "đóng cứng" biến NEXT_PUBLIC_* lúc build, phải truyền qua build arg.
+        # Dùng tên service "backend" làm host vì đây là mạng nội bộ Docker Compose.
+        NEXT_PUBLIC_API_URL: "http://backend:8000"
+    container_name: da2_frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    networks:
+      - da2_network
+
+volumes:
+  sqlite_data:
+
+networks:
+  da2_network:
+    driver: bridge

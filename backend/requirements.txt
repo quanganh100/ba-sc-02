@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+python-dotenv
+requests
+anthropic
+qdrant-client>=1.10
+guardrails-ai
