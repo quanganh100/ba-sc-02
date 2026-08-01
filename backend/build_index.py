@@ -1,24 +1,37 @@
 """
-test_chunking.py
-So sánh 3 cách chia nhỏ tài liệu (chunking) khác nhau, cùng hỏi 1 bộ câu hỏi,
-in ra đoạn văn liên quan nhất mỗi cách tìm được để so sánh chất lượng retrieval.
+build_index.py
+Script ingestion THẬT — đọc toàn bộ tài liệu .md trong DATA_DIR, chunk, tính dense
+vector (Jina) + sparse vector (BM25 thuần Python), rồi upsert vào Qdrant Cloud.
 
-Dùng chung logic chunking với build_index.py (import từ chunking.py) — đảm bảo
-kết quả so sánh ở đây phản ánh đúng những gì build_index.py sẽ thực sự tạo ra.
+KHÁC với test_chunking.py: file này ghi vào COLLECTION_NAME thật trên Qdrant Cloud
+(không phải ":memory:"), và LUÔN dùng chiến lược chunking mặc định (500/80) đã chọn
+sau khi so sánh bằng test_chunking.py — không phải nơi để thử nghiệm chunking nữa.
 
-Dùng Qdrant ":memory:" (local, tạm thời, KHÔNG đụng vào collection thật trên Qdrant Cloud)
-để test không ảnh hưởng dữ liệu production.
+IDEMPOTENT: mỗi chunk có ID xác định (uuid5 từ đường dẫn file + chỉ số chunk trong file
+đó), nên chạy lại nhiều lần khi cập nhật tài liệu chỉ UPSERT đè lên point cũ tương ứng,
+không tạo point trùng lặp mới. Nếu 1 file bị xoá khỏi DATA_DIR, các chunk cũ của file đó
+sẽ vẫn còn tồn tại trong Qdrant (script này không tự xoá point mồ côi) — nếu cần dọn hẳn,
+xoá toàn bộ collection và chạy lại từ đầu.
 
-Chạy: python test_chunking.py
+BREAKING CHANGE SO VỚI BẢN CŨ: collection cũ dùng 1 vector không tên. Để hỗ trợ hybrid
+search (Phase 2), script này XOÁ và TẠO LẠI collection với 2 named vector: "dense" (Jina)
+và "sparse" (BM25). Sau khi chạy xong, rag_chain.py PHẢI được cập nhật để query theo đúng
+named vector này — nếu chưa cập nhật, chatbot sẽ lỗi khi tìm kiếm.
+
+Chạy: python build_index.py
 """
 import os
 import glob
+import uuid
 import requests
 from dotenv import load_dotenv
 from qdrant_client import QdrantClient
-from qdrant_client.models import Distance, VectorParams, PointStruct
+from qdrant_client.models import (
+    Distance, VectorParams, SparseVectorParams, PointStruct, SparseVector,
+)
 
 from chunking import chunk_text
+from bm25_encoder import BM25Encoder
 
 load_dotenv()
 
@@ -27,19 +40,20 @@ JINA_MODEL = "jina-embeddings-v3"
 JINA_EMBED_DIM = 1024
 JINA_API_URL = "https://api.jina.ai/v1/embeddings"
 
+QDRANT_URL = os.getenv("QDRANT_URL")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
+COLLECTION_NAME = os.getenv("QDRANT_COLLECTION_NAME", "asu_tuvan_tuyensinh")
+
 DATA_DIR = os.getenv("DATA_DIR", "./data")
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", 500))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 80))
 
-STRATEGIES = {
-    "A - Đoạn ngắn, không chồng lấp (200/0)": {"chunk_size": 200, "chunk_overlap": 0},
-    "B - Đoạn vừa, có chồng lấp (500/80) [mặc định]": {"chunk_size": 500, "chunk_overlap": 80},
-    "C - Đoạn dài, chồng lấp nhiều (1000/200)": {"chunk_size": 1000, "chunk_overlap": 200},
-}
+BM25_VOCAB_PATH = os.getenv("BM25_VOCAB_PATH", "bm25_vocab.json")
 
-TEST_QUESTIONS = [
-    "Học phí ngành kỹ thuật tại ASU khoảng bao nhiêu?",
-    "Học bổng New American University Scholarship cần điều kiện gì?",
-    "Hạn nộp hồ sơ ưu tiên và hạn thường của ASU là khi nào?",
-]
+# Namespace cố định để tạo UUID xác định (deterministic) từ (file_path, chunk_index).
+# KHÔNG được đổi giá trị này sau khi đã chạy production — nếu đổi, toàn bộ point ID sẽ
+# tính ra khác đi, mất tính idempotent (chạy lại sẽ tạo point mới thay vì update).
+ID_NAMESPACE = uuid.UUID("f47ac10b-58cc-4372-a567-0e02b2c3d479")
 
 
 def embed_texts(texts: list[str], task: str) -> list[list[float]]:
@@ -51,63 +65,115 @@ def embed_texts(texts: list[str], task: str) -> list[list[float]]:
     return [item["embedding"] for item in data]
 
 
-def load_all_documents(data_dir: str) -> list[str]:
-    texts = []
-    for path in glob.glob(os.path.join(data_dir, "**", "*.md"), recursive=True):
+def parse_front_matter(raw_text: str) -> tuple[str | None, str]:
+    """
+    Tài liệu KB có dòng đầu tiên dạng 'Nguồn: <url>', theo sau là nội dung markdown.
+    Trả về (source_url, nội_dung_không_kèm_dòng_nguồn). Nếu file KHÔNG có dòng 'Nguồn:'
+    ở đầu, trả về (None, raw_text nguyên vẹn) để lỗi lộ rõ ở bước load_documents(), thay
+    vì âm thầm gán source_url=None vào payload (dễ bị bỏ sót khi review dữ liệu).
+    """
+    first_line, _, rest = raw_text.partition("\n")
+    if first_line.strip().lower().startswith("nguồn:"):
+        source_url = first_line.split(":", 1)[1].strip()
+        return source_url, rest.lstrip("\n")
+    return None, raw_text
+
+
+def load_documents(data_dir: str) -> list[dict]:
+    """Trả về list[{"file_path", "source_url", "content"}]. Bỏ qua và cảnh báo với
+    file thiếu dòng 'Nguồn:' ở đầu."""
+    docs = []
+    for path in sorted(glob.glob(os.path.join(data_dir, "**", "*.md"), recursive=True)):
         with open(path, "r", encoding="utf-8") as f:
-            texts.append(f.read())
-    return texts
+            raw_text = f.read()
+        source_url, content = parse_front_matter(raw_text)
+        if source_url is None:
+            print(f"  CẢNH BÁO: '{path}' không có dòng 'Nguồn: <url>' ở đầu file — bỏ qua.")
+            continue
+        docs.append({"file_path": path, "source_url": source_url, "content": content})
+    return docs
 
 
-def build_and_query(chunk_size: int, chunk_overlap: int, documents: list[str], collection_name: str):
-    client = QdrantClient(":memory:")  # local tạm thời, không đụng Cloud
-
+def build_all_chunks(docs: list[dict]) -> list[dict]:
+    """Trả về list[{"file_path", "source_url", "chunk_index", "text", "point_id"}]."""
     all_chunks = []
-    for doc in documents:
-        all_chunks.extend(chunk_text(doc, chunk_size=chunk_size, chunk_overlap=chunk_overlap))
+    for doc in docs:
+        pieces = chunk_text(doc["content"], chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+        for i, text in enumerate(pieces):
+            point_id = str(uuid.uuid5(ID_NAMESPACE, f"{doc['file_path']}::{i}"))
+            all_chunks.append({
+                "file_path": doc["file_path"],
+                "source_url": doc["source_url"],
+                "chunk_index": i,
+                "text": text,
+                "point_id": point_id,
+            })
+    return all_chunks
 
+
+def recreate_collection(client: QdrantClient):
+    if client.collection_exists(COLLECTION_NAME):
+        client.delete_collection(COLLECTION_NAME)
     client.create_collection(
-        collection_name=collection_name,
-        vectors_config=VectorParams(size=JINA_EMBED_DIM, distance=Distance.COSINE),
+        collection_name=COLLECTION_NAME,
+        vectors_config={"dense": VectorParams(size=JINA_EMBED_DIM, distance=Distance.COSINE)},
+        sparse_vectors_config={"sparse": SparseVectorParams()},
     )
-
-    BATCH = 32
-    for i in range(0, len(all_chunks), BATCH):
-        batch = all_chunks[i:i + BATCH]
-        vectors = embed_texts(batch, task="retrieval.passage")
-        points = [
-            PointStruct(id=i + j, vector=vectors[j], payload={"text": batch[j]})
-            for j in range(len(batch))
-        ]
-        client.upsert(collection_name=collection_name, points=points)
-
-    return client, len(all_chunks)
 
 
 def main():
-    if not JINA_API_KEY:
-        raise RuntimeError("Chưa có JINA_API_KEY trong .env")
+    for var_name, var_value in [
+        ("JINA_API_KEY", JINA_API_KEY), ("QDRANT_URL", QDRANT_URL), ("QDRANT_API_KEY", QDRANT_API_KEY),
+    ]:
+        if not var_value:
+            raise EnvironmentError(f"Thiếu {var_name} trong .env")
 
-    documents = load_all_documents(DATA_DIR)
-    print(f"Đã đọc {len(documents)} file từ '{DATA_DIR}'.\n")
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
 
-    for name, params in STRATEGIES.items():
-        print(f"\n{'=' * 70}\nChiến lược: {name}")
-        collection_name = f"test_{abs(hash(name))}"
-        client, n_chunks = build_and_query(
-            params["chunk_size"], params["chunk_overlap"], documents, collection_name
-        )
-        print(f"Tổng số chunk tạo ra: {n_chunks}")
+    print(f"Đang đọc tài liệu từ '{DATA_DIR}'...")
+    docs = load_documents(DATA_DIR)
+    print(f"Đã đọc {len(docs)} file hợp lệ.")
 
-        for q in TEST_QUESTIONS:
-            print(f"\n  Câu hỏi: {q}")
-            query_vector = embed_texts([q], task="retrieval.query")[0]
-            results = client.query_points(
-                collection_name=collection_name, query=query_vector, limit=1, with_payload=True
-            ).points
-            top = results[0]
-            preview = top.payload["text"].replace("\n", " ")[:180]
-            print(f"  Top-1 kết quả (score={top.score:.3f}): {preview}...")
+    print("Đang chunk...")
+    all_chunks = build_all_chunks(docs)
+    print(f"Tổng số chunk: {len(all_chunks)}")
+
+    print("Đang fit BM25 encoder trên toàn bộ corpus...")
+    encoder = BM25Encoder()
+    encoder.fit([c["text"] for c in all_chunks])
+    encoder.save(BM25_VOCAB_PATH)
+    print(f"Đã lưu vocab BM25 vào '{BM25_VOCAB_PATH}' ({len(encoder.vocab)} từ) — "
+          f"rag_chain.py cần load lại file này để encode câu hỏi lúc query.")
+
+    print(f"Đang tạo lại collection '{COLLECTION_NAME}' (named vectors: dense + sparse)...")
+    recreate_collection(client)
+
+    print("Đang embed + upsert...")
+    BATCH = 32
+    for i in range(0, len(all_chunks), BATCH):
+        batch = all_chunks[i:i + BATCH]
+        dense_vectors = embed_texts([c["text"] for c in batch], task="retrieval.passage")
+
+        points = []
+        for chunk, dense_vec in zip(batch, dense_vectors):
+            sparse = encoder.encode_document(chunk["text"])
+            points.append(PointStruct(
+                id=chunk["point_id"],
+                vector={
+                    "dense": dense_vec,
+                    "sparse": SparseVector(indices=sparse["indices"], values=sparse["values"]),
+                },
+                payload={
+                    "text": chunk["text"],
+                    "source_url": chunk["source_url"],
+                    "file_path": chunk["file_path"],
+                    "chunk_index": chunk["chunk_index"],
+                },
+            ))
+        client.upsert(collection_name=COLLECTION_NAME, points=points)
+        print(f"  Đã upsert {min(i + BATCH, len(all_chunks))}/{len(all_chunks)} chunk...")
+
+    print("Hoàn tất.")
 
 
 if __name__ == "__main__":

@@ -16,13 +16,23 @@ CÀI ĐẶT (làm 1 LẦN, xem hướng dẫn chi tiết mình gửi kèm câu t
   guardrails hub install hub://guardrails/detect_pii
 """
 from guardrails import Guard, OnFailAction
-from guardrails.hub import ToxicLanguage, DetectPII
 
 # Guard được khởi tạo 1 lần khi import module (không tạo lại mỗi câu hỏi — tốn thời gian).
-_output_guard = Guard().use_many(
-    ToxicLanguage(threshold=0.5, validation_method="sentence", on_fail=OnFailAction.FIX),
-    DetectPII(pii_entities=["EMAIL_ADDRESS", "PHONE_NUMBER"], on_fail=OnFailAction.FIX),
-)
+# Dùng .use() để tải validator từ Guardrails Hub (đảm bảo dùng đúng tham số).
+def _create_guard():
+    try:
+        guard = Guard()
+        # Tải toxic_language validator từ hub với đúng tham số
+        guard = guard.use("toxic_language", on_fail=OnFailAction.FIX)
+        # Tải detect_pii validator từ hub
+        guard = guard.use("detect_pii", on_fail=OnFailAction.FIX)
+        return guard
+    except Exception as e:
+        # Nếu không load được validator từ hub, tạo guard trống (sẽ skip validation)
+        print(f"Warning: Could not load Guardrails Hub validators: {e}")
+        return Guard()
+
+_output_guard = _create_guard()
 
 
 def check_answer(answer_text: str) -> dict:

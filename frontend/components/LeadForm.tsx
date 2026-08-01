@@ -2,8 +2,10 @@
 
 import { useState } from "react";
 import { submitLead } from "@/lib/api";
+import { useSessionId } from "@/lib/useSessionId";
 
 export default function LeadForm() {
+  const sessionId = useSessionId();
   const [name, setName] = useState("");
   const [contact, setContact] = useState("");
   const [status, setStatus] = useState<"idle" | "submitting" | "success" | "error">("idle");
@@ -17,7 +19,7 @@ export default function LeadForm() {
 
     setStatus("submitting");
     try {
-      await submitLead({ name, contact });
+      await submitLead({ name, contact }, sessionId);
       setStatus("success");
       setName("");
       setContact("");

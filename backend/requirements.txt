@@ -6,3 +6,4 @@ requests
 anthropic
 qdrant-client>=1.10
 guardrails-ai
+PyJWT

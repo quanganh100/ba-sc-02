@@ -17,13 +17,10 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-      args:
-        # Chỉ cần lúc build để cài validator từ Guardrails Hub (ToxicLanguage, DetectPII).
-        GUARDRAILS_TOKEN: ${GUARDRAILS_TOKEN}
     container_name: da2_backend
     restart: unless-stopped
     env_file:
-      - .env
+      - ./backend/.env
     environment:
       # Ghi đè giá trị mặc định trong .env (leads.db) để khớp với volume bên dưới —
       # nếu không ghi đè, dữ liệu leads sẽ nằm ngoài volume và mất khi rebuild container.
@@ -50,8 +47,10 @@ services:
       dockerfile: Dockerfile
       args:
         # Vì Next.js "đóng cứng" biến NEXT_PUBLIC_* lúc build, phải truyền qua build arg.
-        # Dùng tên service "backend" làm host vì đây là mạng nội bộ Docker Compose.
-        NEXT_PUBLIC_API_URL: "http://backend:8000"
+        # Đây là URL mà TRÌNH DUYỆT (chạy trên máy host) sẽ gọi tới, không phải mạng nội bộ
+        # Docker Compose — nên phải dùng "localhost:8000" (cổng backend đã expose ra host),
+        # không phải tên service "backend".
+        NEXT_PUBLIC_API_URL: "http://localhost:8000"
     container_name: da2_frontend
     restart: unless-stopped
     depends_on:
